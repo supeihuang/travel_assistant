@@ -1,0 +1,33 @@
+# AI Travel Assistant - dependencies (pinned to a known-working env). Python 3.9+.
+# Install:  pip install -r requirements.txt
+# NOTE: keep comments ASCII-only; pip reads this file with the OS locale (GBK on
+# Chinese Windows) and will fail on non-ASCII bytes.
+
+# ---- core ----
+gradio==6.19.0
+requests==2.32.5
+cachetools==7.1.4
+
+# ---- export (PDF / Markdown) ----
+reportlab==5.0.0
+
+# ---- web travel-guide search ----
+beautifulsoup4==4.14.3
+
+# ---- RAG knowledge base ----
+faiss-cpu==1.14.3
+numpy==1.26.4
+langchain-core==1.4.8
+langchain-community==0.4.2
+langchain-text-splitters==1.1.2
+
+# ---- document parsing (knowledge base import: PDF/Word/PPT/sheets) ----
+PyPDF2==3.0.1
+python-docx==1.2.0
+python-pptx==1.0.2
+pandas==3.0.3
+
+# ---- optional (feature degrades gracefully if missing) ----
+# mem0ai        # cross-session long-term memory (needs openai under the hood)
+# pdfplumber    # better PDF table/layout extraction
+# docx2txt      # alternative Word parser

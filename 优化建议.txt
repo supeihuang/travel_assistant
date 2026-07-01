@@ -1,0 +1,394 @@
+================================================================================
+                    AI旅游规划助手 — 代码优化建议
+================================================================================
+                    生成日期：2026年6月24日
+================================================================================
+
+一、【安全性】严重问题，建议优先修复
+--------------------------------------------------------------------------------
+
+1.  config.py 硬编码 API Key（高危）
+    文件：travel_assistant/config.py 第17-43行
+    问题：QWAN_API_KEY、QWEATHER_API_KEY、AMAP_WEB_KEY 等密钥直接以明文
+          默认值硬编码在源码中。一旦代码提交至 Git，密钥即永久泄露。
+    建议：
+      - 删除所有默认值，仅从环境变量读取
+      - 使用 python-dotenv 加载 .env 文件（.env 加入 .gitignore）
+      - 增加启动时的强制校验：关键 Key 缺失应终止启动，而非仅 warning
+      - 示例：
+        QWAN_API_KEY = os.getenv("QWAN_API_KEY")
+        if not QWAN_API_KEY:
+            raise RuntimeError("QWAN_API_KEY 未设置，请检查 .env 文件")
+
+2.  vector_store.py 反序列化安全风险
+    文件：travel_assistant/rag/vector_store.py 第53行
+    问题：allow_dangerous_deserialization=True 允许 pickle 反序列化任意
+          Python 对象，如果 FAISS 索引文件被恶意替换，可导致远程代码执行。
+    建议：
+      - 上线前切换为 allow_dangerous_deserialization=False
+      - 改用 FAISS 的 index.faiss + index.pkl 分离方案，对 pkl 做签名校验
+      - 或者使用安全的序列化格式替代 pickle（如 safetensors）
+
+3.  auth.py 旧密码兼容存在降级攻击风险
+    文件：travel_assistant/core/auth.py 第86-91行
+    问题：登录时如果 PBKDF2 验证失败，自动回退到单次 SHA256 验证。
+          攻击者可以伪造一个旧格式的 SHA256 哈希，绕过 PBKDF2 保护。
+    建议：
+      - 给用户表增加 password_version 字段（1=SHA256, 2=PBKDF2）
+      - 仅当 password_version=1 时才尝试旧格式验证
+      - 升级后立即将 password_version 设为 2，不再回退
+
+4.  Gradio 密码自动填充清理逻辑不可靠
+    文件：travel_assistant/ui/app.py 第101-127行
+    问题：通过 JavaScript MutationObserver 强制清空密码字段是一种 hack，
+          可能在 Gradio 版本更新后失效，且无法防御浏览器原生密码管理器。
+    建议：
+      - 不要在浏览器端强制清除密码自动填充（这反而引入不一致行为）
+      - 服务端应在每次请求后使 token/session 失效
+      - 考虑使用 Gradio 的 auth 框架或 OAuth2 替代自建认证
+
+
+二、【架构设计】影响可扩展性和可维护性
+--------------------------------------------------------------------------------
+
+1.  全局单例过多，缺乏依赖注入
+    涉及文件：core/llm_client.py, core/app_state.py, tools/registry.py,
+             memory/mem0_client.py, core/embeddings.py
+    问题：大量模块级全局实例（llm, mcp, embeddings, _state, _mem0_instance），
+          导致：
+          - 单元测试困难（无法 mock 和隔离）
+          - 多用户并发时共享状态可能互相干扰
+          - 模块加载顺序敏感
+    建议：
+      - 引入依赖注入容器（如 dependency-injector 或简单工厂模式）
+      - 每个 Session 持独立的 Agent/LLM 实例
+      - 至少将全局状态收敛到一个 AppContext 类中统一管理
+
+2.  UI 层 app.py 过于臃肿（511行）
+    文件：travel_assistant/ui/app.py
+    问题：app.py 包含了 CSS、JS、页面布局、认证回调、聊天逻辑、
+          RAG 配置等所有 UI 逻辑，职责不清。
+    建议：
+      - 拆分为 app.py（入口）+ ui/auth_page.py + ui/chat_page.py
+        + ui/rag_page.py + ui/styles.py
+      - 认证回调函数 _do_auth 返回 12 元组，极难维护，改用 dataclass
+        + Gradio 的 gr.State 传递结构化数据
+      - JavaScript/CSS 抽取为独立文件，通过 gr.HTML 引用外部资源
+
+3.  session.py 使用 JSON 文件存储，不适合生产环境
+    文件：travel_assistant/core/session.py
+    问题：
+      - 每次保存都是全量写入整个 JSON，会话量大时 IO 开销高
+      - 没有并发锁，多 Tab 同时操作可能数据丢失
+      - 无法做高效查询（如按时间排序、搜索历史消息）
+    建议：
+      - 迁移至 SQLite（零配置、无需外部服务）
+      - 表结构：sessions(id, user_id, title, created_at, updated_at)
+      - 消息表：messages(id, session_id, role, content, created_at)
+      - 增量写入，只保存新增的消息，而非整个文件
+
+4.  Agent 每次会话加载都创建新实例
+    文件：travel_assistant/core/session.py 第90行
+    问题：load_sessions_for_user 中每个会话都创建新的 Agent()，
+          但 Agent 内部仅持有 llm 和 mcp 引用（都是全局单例），
+          创建新实例没有意义且浪费内存。
+    建议：
+      - Agent 改为轻量级，不持有重资源
+      - 或者单一 Agent 实例供所有会话共享，会话仅保存 messages 历史
+
+5.  hotel.py 与 transport.py 存在循环依赖风险
+    文件：travel_assistant/tools/hotel.py 第19行
+    问题：hotel.py 从 transport.py 导入 _city_to_iata、_is_iata、
+          amadeus_get_token 三个函数。如果 transport.py 未来也引用
+          hotel.py，将导致循环导入。
+    建议：
+      - 抽取共享工具函数到 tools/utils.py 或 core/helpers.py
+      - 将 IATA 映射、Amadeus token 管理等通用逻辑独立出来
+
+
+三、【性能优化】
+--------------------------------------------------------------------------------
+
+1.  缺少 LLM 流式输出（Streaming）
+    涉及文件：core/llm_client.py, core/agent.py, ui/app.py
+    问题：当前完全采用同步非流式调用。对于旅行规划这种可能耗时 10-30 秒的
+          任务，用户只能干等，体验极差。且 app.py 使用 threading 阻塞轮询
+          t.join(timeout=0.3)，浪费 CPU。
+    建议：
+      - llm_client.py 增加 stream=True 的 chat_stream() 方法，使用
+        requests 的 stream=True 或 SSE 解析
+      - Agent.run_with_log 改为生成器（yield），逐 token 产出
+      - app.py 使用 Gradio 的 generator 模式，实时更新 chatbot 组件
+      - 这样可以移除 threading + _cancel_flag 的脆弱机制
+
+2.  LLM 客户端每次请求新建 Session
+    文件：travel_assistant/core/llm_client.py 第63行
+    问题：chat() 方法每次调用都 requests.Session()，无法复用 TCP 连接，
+          增加 TLS 握手开销（通常 50-200ms）。
+    建议：
+      - 使用模块级 requests.Session() 单例（复用连接池）
+      - 或使用 httpx.AsyncClient 配合连接池
+
+3.  QwenLLM 重试延迟线性增长过慢
+    文件：travel_assistant/core/llm_client.py 第78行
+    问题：delay = 0.8 * (attempt + 1)，即 0.8s → 1.6s → 2.4s，
+          对于 429 Rate Limit 场景退避不够充分。
+    建议：
+      - 使用指数退避: delay = min(2 ** attempt, 30) 秒
+      - 对 429 响应，如果包含 Retry-After 头，优先使用该值
+
+4.  mem0_client.py 存在重复导入和空字典退化
+    文件：travel_assistant/memory/mem0_client.py 第13-46行
+    问题：
+      - TTLCache 被导入两次（第13行和第41行）
+      - 当 cachetools 不可用时 _search_cache 退化为普通 dict，
+        永远不清理过期缓存，可能导致内存泄漏
+    建议：
+      - 清理重复导入
+      - cachetools 不可用时使用自定义 TTLCache（基于 time + dict）
+
+5.  weather.py _WCODE_RANGES 线性查找
+    文件：travel_assistant/tools/weather.py 第22-40行
+    问题：wcode_to_text() 遍历列表查找，平均 O(n/2)=5 次比较。
+          虽然 n 很小，但直接使用 dict 可 O(1) 且更清晰。
+    建议：
+      - 构建查找表: WCODE_MAP = {0:"晴", 1:"多云", 2:"多云", 3:"多云", ...}
+      - 只在初始化时构建一次，运行时直接 dict.get()
+      - 或将区间展开为完整映射（0-3条目，空间换时间）
+
+6.  RAG 向量检索未使用近似 KNN
+    文件：travel_assistant/rag/vector_store.py
+    问题：FAISS 默认使用精确搜索（IndexFlatL2），当向量库达到数万条
+          时检索速度会明显下降。
+    建议：
+      - 文档量 >10,000 时切换到 IndexIVFFlat 或 IndexHNSWFlat
+      - 在 build_faiss_db 中根据 chunk 数量自动选择索引类型
+
+7.  12306 票价查询是串行的（每趟车一条 HTTP 请求）
+    文件：travel_assistant/tools/transport.py 第189-201行
+    问题：展示 n 条余票时，对每趟车串行查询票价，top_n=10 时需要
+          额外 10 次 HTTP 请求。
+    建议：
+      - 使用 ThreadPoolExecutor 并行查询票价（类似 budget.py 的做法）
+      - 或者默认 include_price=False，用户主动要求时才查
+
+8.  hotel.py 取最佳报价使用全量排序
+    文件：travel_assistant/tools/hotel.py 第208-213行
+    问题：sorted(offers, key=...) 全量排序 O(n log n)，只需要最小值。
+    建议：
+      - 改用 min(offers, key=lambda o: float(...))
+
+
+四、【功能完善】
+--------------------------------------------------------------------------------
+
+1.  缺少对话历史自动摘要
+    涉及文件：core/agent.py, core/session.py
+    问题：对话轮次增多后，messages 数组越来越长，超出 LLM 上下文窗口
+          后模型会"遗忘"早期信息或被截断。
+    建议：
+      - 当消息列表 token 数接近模型限制的 70% 时，自动对历史消息做摘要
+      - 摘要策略：保留最近 5 轮完整对话 + 早期对话的 LLM 生成摘要
+      - 摘要本身也加入 system prompt
+
+2.  get_current_time 工具忽略时区参数
+    文件：travel_assistant/tools/weather.py 第112-113行
+    问题：函数声明了 timezone 参数但始终使用 datetime.now()（本地时间），
+          参数形同虚设。
+    建议：
+      - 使用 zoneinfo 或 pytz 根据 timezone 参数返回对应时区时间
+      - 或者移除该参数，明确说明只返回北京时间
+
+3.  calculate 工具未注册 description 中的参数说明
+    文件：travel_assistant/tools/weather.py 第256-268行
+    问题：calculate 的 op 参数在 LLM 的 JSON Schema 中没有合法值
+          的枚举约束（enum），模型可能传入 "plus"、"+" 等无效操作。
+    建议：
+      - 使用 @mcp.tool(params={"a":"操作数A","b":"操作数B","op":"运算类型"})
+        明确参数描述
+      - 或在 parameters 中添加 "enum": ["add","subtract","multiply","divide"]
+
+4.  缺少 Token 使用量统计和费用追踪
+    涉及文件：core/llm_client.py, core/agent.py
+    问题：无法知道每次对话消耗了多少 token、费用多少，不利于成本控制。
+    建议：
+      - 解析 LLM 响应的 usage 字段（prompt_tokens, completion_tokens）
+      - 在日志/UI 中展示本次会话累计 token、估算费用
+      - 增加每日/每用户 token 上限配置
+
+5.  RAG 未实现混合检索（Hybrid Search）
+    涉及文件：rag/vector_store.py
+    问题：仅使用向量相似度检索，对于精确关键词匹配（如地名、酒店名）
+          可能召回不相关的结果，BM25 稀疏检索可互补。
+    建议：
+      - 集成 BM25 检索作为补充（可使用 rank_bm25 库）
+      - 实现 RRF（Reciprocal Rank Fusion）融合两路结果
+      - 作为可选增强（对中文内容 BM25 分词可用 jieba）
+
+6.  plan_trip_overview 硬编码了单城市
+    文件：travel_assistant/tools/budget.py 第111行
+    问题：budget 计算时 city_count 被硬编码为 1，无法处理多城市行程。
+    建议：
+      - 将 city_count 暴露为 plan_trip_overview 的参数
+      - 或者自动从用户消息中提取城市数量
+
+7.  缺少前端对话导出功能
+    涉及文件：ui/app.py
+    问题：用户无法导出对话记录（PDF/HTML/Markdown），换设备后历史丢失。
+    建议：
+      - 增加 "导出对话" 按钮，支持 Markdown / PDF / HTML 格式
+      - 结合现有的 session JSON，提供一键导出
+
+8.  mem0 记忆写入时 infer=False 可能丢失上下文
+    文件：travel_assistant/memory/mem0_client.py 第149行
+    问题：infer=False 意味着 mem0 不会自动推理/提取记忆事实，
+          只是原样存储原始对话文本。mem0 的核心价值（智能抽取记忆）
+          未被充分利用。
+    建议：
+      - 改为 infer=True，让 mem0 自动识别和提取关键信息
+      - 或先尝试 infer=True，失败时回退 infer=False
+
+
+五、【代码质量】
+--------------------------------------------------------------------------------
+
+1.  异常处理过于宽泛，掩盖真实错误
+    涉及文件：几乎所有模块
+    问题：大量使用 except Exception 笼统捕获，日志级别为 warning，
+          真实 bug 容易被忽略。
+    示例：
+      - vector_store.py 第59行：FAISS 加载失败仅 log error
+      - weather.py 第158行：天气获取失败仅 log warning
+      - session.py 第99行：会话加载失败静默创建新会话，覆盖了原有数据
+    建议：
+      - 区分预期异常（网络超时、API 限流）与未预期异常（代码 bug）
+      - 预期异常 catch 具体类型 + info 日志，非预期异常 re-raise 或 error 日志
+      - session.py 加载失败时不应静默覆盖，应备份损坏文件并提示用户
+
+2.  transport.py 使用 setdefault 有逻辑 bug
+    文件：travel_assistant/tools/transport.py 第90行
+    问题：state.station_cache.setdefault(name, code) 使用 setdefault
+          意味着只保留第一次出现的编码。但在 12306 站名文件中，
+          同名车站可能对应不同编码（如北京有多个站），keep-first
+          策略可能选到错误的站。
+    建议：
+      - 改为针对性处理：城市名直接匹配优先（北京→BJP）
+      - 区/县/镇级别按精确匹配；同名车站保留列表供 LLM 选择
+
+3.  Gradio 事件链 .then() 缺少错误处理
+    文件：travel_assistant/ui/app.py 第479-484行
+    问题：send_btn.click → _start_chat → chat_send_safe → _finish_chat
+          如果 chat_send_safe 内部抛出未捕获异常，_finish_chat 不会执行，
+          导致 "发送" 按钮永久隐藏。
+    建议：
+      - 在 chat_send_safe 最外层包裹 try-except，确保 finally 恢复按钮状态
+      - 或使用 Gradio 的 .success() / .failure() 回调分离成功/失败路径
+
+4.  缺少类型注解和文档字符串
+    涉及文件：多处
+    问题：部分函数返回值类型未标注（如 _do_auth 返回含 12 个元素的元组），
+          不便于 IDE 智能提示和静态检查。
+    建议：
+      - 对公开函数补全类型注解（尤其是返回值类型）
+      - 复杂返回值用 TypedDict 或 dataclass 代替裸元组
+      - 运行 mypy 或 pyright 进行静态类型检查
+
+5.  core/__init__.py 为空文件，未做包的公开 API 控制
+    问题：没有 __all__ 定义，外部可能直接 import 内部模块。
+    建议：
+      - 在 core/__init__.py 中定义 __all__，显式暴露公开接口
+      - 同理 tools/__init__.py、ui/__init__.py、rag/__init__.py
+
+6.  缺少单元测试
+    问题：整个项目没有任何测试文件（未见 test_*.py）。
+    建议：
+      - 至少为核心逻辑编写单元测试：auth.py（密码哈希）、
+        agent.py（工具调用循环模拟）、registry.py（工具注册/调用）
+      - 使用 pytest + unittest.mock 隔离外部 API 依赖
+      - CI 中加入 pytest 和 coverage 门槛（如 >70%）
+
+7.  embedding.py 存在无效依赖声明
+    文件：travel_assistant/core/embeddings.py 第15-22行
+    问题：尝试从 langchain_core.embeddings 导入 Embeddings 基类，
+          但实际 embed_documents 和 embed_query 方法完全是自定义实现，
+          不依赖 langchain 的任何功能。声明 langchain_core 未安装时
+          Embeddings = object 也无意义。
+    建议：
+      - 直接移除 langchain 导入，自定义基类或使用 Protocol
+      - 或完整使用 langchain 的 Embeddings 接口（含速率限制、批处理等）
+
+8.  session.py 中文件名过滤过于宽容
+    文件：travel_assistant/core/session.py 第20-24行
+    问题：对特殊字符仅替换为下划线，不限制文件名校验范围。
+          用户输入 "user_001" 和 "user_001_" 均映射为不同文件，
+          但容易产生混淆；且截断到 64 字符可能产生哈希碰撞。
+    建议：
+      - 使用 SHA256(username) 的前 16 位十六进制作为文件名
+      - 或在 users.json 中记录 username 到 session 文件的映射关系
+
+
+六、【用户体验】
+--------------------------------------------------------------------------------
+
+1.  密码修改后强制退出再登录
+    文件：travel_assistant/ui/app.py 第359-364行
+    问题：修改密码成功后清除所有会话并强制返回登录页。虽然安全，
+          但对用户而言体验突兀——刚配置好的对话全部丢失。
+    建议：
+      - 修改密码成功后保持在聊天界面，仅需重新验证（弹出验证框）
+      - 或至少提示用户 "修改成功，当前会话将保留，请重新登录以同步"
+
+2.  会话标题仅取用户消息前20字符
+    文件：travel_assistant/ui/app.py 第468行
+    问题：title = text[:20] + "..." 过于简单，"请帮我规划北京3日游..." 
+          → "请帮我规划北京3日游..."（实际只截断到"请帮我规划北京3日"）
+    建议：
+      - 调用 LLM 自动生成 3-8 字标题（额外一次小模型调用，成本极低）
+      - 或提取核心关键词：北京3日游
+
+3.  缺少 API 状态指示器
+    问题：用户发送问题后，UI 没有任何加载进度指示（仅按钮切换），
+          LLM 调用期间用户不知道系统在干什么。
+    建议：
+      - 在 chatbot 上方或消息区域增加状态条（"正在查询天气..."→
+        "正在搜索酒店..."→"正在整理答案..."）
+      - 利用 Agent 的执行日志实时更新状态
+
+4.  mem0/RAG 开关状态对用户不直观
+    问题：设置面板中的"启用长期记忆"和"启用知识库"开关，用户不太理解
+          开启/关闭的实际效果差异。
+    建议：
+      - 增加 tooltip 说明（Gradio 支持 info= 参数）
+      - 或在首次使用时弹窗引导
+
+
+七、【总结与优先级建议】
+--------------------------------------------------------------------------------
+
+    紧急（安全/数据丢失风险）：
+      1. 移除 config.py 中所有硬编码 API Key
+      2. 修复 vector_store.py 的 allow_dangerous_deserialization
+      3. 修复 auth.py 的旧密码回退逻辑
+      4. session.py 加载失败时不要静默覆盖数据
+
+    高优先级（性能/体验）：
+      5. 实现 LLM 流式输出（Streaming）
+      6. 引入对话历史自动摘要
+      7. 将 JSON 文件存储迁移到 SQLite
+      8. 拆分 app.py，降低单文件复杂度
+
+    中优先级（架构/质量）：
+      9. 引入依赖注入，减少全局单例
+      10. 补全单元测试
+      11. 12306 票价并行查询
+      12. 异常处理分类（预期 vs 非预期）
+
+    低优先级（锦上添花）：
+      13. 对话导出功能
+      14. BM25 混合检索
+      15. Token 使用量统计
+      16. 会话标题 LLM 自动生成
+
+================================================================================
+                           — 共 30 条优化建议 —
+================================================================================
